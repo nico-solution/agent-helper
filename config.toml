@@ -1,0 +1,6 @@
+[auto_install]
+enabled = false
+mode = "ask"                 # "ask" | "dry-run" | "auto"
+allowlist = ["ffmpeg"]
+trusted_sources = ["apt", "brew", "winget"]
+log_path = ".cache/agent-helper/install.log.jsonl"

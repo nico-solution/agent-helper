@@ -1,0 +1,12 @@
+[project]
+name = "agent-helper"
+version = "0.1.0"
+description = "Tool resolver, conservative step guard, and living plan for AI agents"
+requires-python = ">=3.11"
+
+[project.scripts]
+agent-helper = "agent_helper.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
