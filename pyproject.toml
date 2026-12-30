@@ -2,7 +2,26 @@
 name = "agent-helper"
 version = "0.1.0"
 description = "Tool resolver, conservative step guard, and living plan for AI agents"
+readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.11"
+authors = [{name = "nico-solution"}]
+keywords = ["ai-agents", "mcp", "tool-resolver", "step-guard", "living-plan", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries",
+]
+
+[project.urls]
+Homepage = "https://github.com/nico-solution/agent-helper"
+Repository = "https://github.com/nico-solution/agent-helper"
+Issues = "https://github.com/nico-solution/agent-helper/issues"
 
 [project.scripts]
 agent-helper = "agent_helper.cli:main"
@@ -11,3 +30,6 @@ agent-helper-mcp = "agent_helper.mcp_server:main"
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agent_helper*"]
