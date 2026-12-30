@@ -9,3 +9,7 @@ log_path = ".cache/agent-helper/install.log.jsonl"
 linked_dirs = []          # user-linked tool folders
 skill_dirs = []           # folders containing <name>/SKILL.md
 cache_path = ".cache/agent-helper/tools.json"
+
+[resolver.package_map]
+# Optional binary -> package name overrides (built-in apt defaults already cover convert/rg/fd/gs/pip)
+# convert = "imagemagick"

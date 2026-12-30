@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 
 [project.scripts]
 agent-helper = "agent_helper.cli:main"
+agent-helper-mcp = "agent_helper.mcp_server:main"
 
 [build-system]
 requires = ["setuptools>=61"]

@@ -8,7 +8,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from .util import append_jsonl, now
+from .util import append_jsonl, now, read_json, update_json
 
 MODES = ("ask", "dry-run", "auto")
 INSTALL_CMDS = {
@@ -17,12 +17,21 @@ INSTALL_CMDS = {
     "winget": "winget install {pkg}",
 }
 MANAGER_BIN = {"apt": "apt-get", "brew": "brew", "winget": "winget"}
+DEFAULT_PACKAGE_MAP = {
+    "apt": {
+        "convert": "imagemagick",
+        "rg": "ripgrep",
+        "fd": "fd-find",
+        "gs": "ghostscript",
+        "pip": "python3-pip",
+    }
+}
 UNKNOWN = "unknown"
 
 
 def load_config(path="config.toml") -> dict:
     p = Path(path)
-    data = tomllib.loads(p.read_text()) if p.exists() else {}
+    data = tomllib.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     ai = data.get("auto_install", {})
     rs = data.get("resolver", {})
     return {
@@ -34,7 +43,17 @@ def load_config(path="config.toml") -> dict:
         "linked_dirs": rs.get("linked_dirs", []),
         "skill_dirs": rs.get("skill_dirs", []),
         "cache_path": rs.get("cache_path", ".cache/agent-helper/tools.json"),
+        "package_map": dict(rs.get("package_map", {})),
     }
+
+
+def package_name(tool: str, src: str, cfg: dict | None = None) -> str:
+    """Resolve binary name -> package manager package name."""
+    if cfg:
+        mapped = cfg.get("package_map", {}).get(tool)
+        if mapped:
+            return mapped
+    return DEFAULT_PACKAGE_MAP.get(src, {}).get(tool, tool)
 
 
 # ---- cache ---------------------------------------------------------------
@@ -42,26 +61,16 @@ def _is_exec(p) -> bool:
     return bool(p) and os.path.isfile(p) and os.access(p, os.X_OK)
 
 
-def _load_cache(cfg) -> dict:
-    p = Path(cfg["cache_path"])
-    if p.exists():
-        try:
-            return json.loads(p.read_text())
-        except json.JSONDecodeError:
-            return {}
-    return {}
-
-
-def _save_cache(cfg, cache: dict) -> None:
-    p = Path(cfg["cache_path"])
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(cache, indent=2))
-
-
 def _cache_put(cfg, tool, path, found_in):
-    cache = _load_cache(cfg)
-    cache[tool] = {"path": path, "found_in": found_in, "cached_at": now()}
-    _save_cache(cfg, cache)
+    def _mut(cache):
+        cache[tool] = {"path": path, "found_in": found_in, "cached_at": now()}
+    update_json(cfg["cache_path"], dict, _mut)
+
+
+def _cache_del(cfg, tool):
+    def _mut(cache):
+        cache.pop(tool, None)
+    update_json(cfg["cache_path"], dict, _mut)
 
 
 def find_existing(tool: str, cfg: dict):
@@ -75,13 +84,12 @@ def find_existing(tool: str, cfg: dict):
         if _is_exec(str(cand)):
             _cache_put(cfg, tool, str(cand), "linked_dir")
             return str(cand), "linked_dir"
-    cache = _load_cache(cfg)
+    cache = read_json(cfg["cache_path"], dict)
     entry = cache.get(tool)
     if entry:
         if _is_exec(entry.get("path")):
             return entry["path"], "cache"
-        del cache[tool]  # stale
-        _save_cache(cfg, cache)
+        _cache_del(cfg, tool)
     return None, None
 
 
@@ -109,16 +117,31 @@ def _run(runner, cmd):
         return ""
 
 
-def install_plan(tool: str, src: str, runner=subprocess.run) -> dict:
-    plan = {"source": src, "command": INSTALL_CMDS[src].format(pkg=tool),
-            "target_path": UNKNOWN, "version": UNKNOWN, "checksum": UNKNOWN}
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def install_plan(tool: str, src: str, runner=subprocess.run, cfg: dict | None = None) -> dict:
+    pkg = package_name(tool, src, cfg)
+    if src == "apt" and _is_root():
+        cmd = f"apt-get install -y {pkg}"
+    else:
+        cmd = INSTALL_CMDS[src].format(pkg=pkg)
+    plan = {
+        "source": src,
+        "package": pkg,
+        "command": cmd,
+        "target_path": UNKNOWN,
+        "version": UNKNOWN,
+        "checksum": UNKNOWN,
+    }
     if src == "apt":
         plan["target_path"] = f"/usr/bin/{tool}"
-        for line in _run(runner, ["apt-cache", "policy", tool]).splitlines():
+        for line in _run(runner, ["apt-cache", "policy", pkg]).splitlines():
             if line.strip().startswith("Candidate:"):
                 plan["version"] = line.split(":", 1)[1].strip()
                 break
-        for line in _run(runner, ["apt-cache", "show", tool]).splitlines():
+        for line in _run(runner, ["apt-cache", "show", pkg]).splitlines():
             if line.startswith("SHA256:"):
                 plan["checksum"] = line.split(":", 1)[1].strip()
                 break
@@ -127,7 +150,7 @@ def install_plan(tool: str, src: str, runner=subprocess.run) -> dict:
         if prefix:
             plan["target_path"] = f"{prefix}/bin/{tool}"
         try:
-            info = json.loads(_run(runner, ["brew", "info", "--json=v2", tool]) or "{}")
+            info = json.loads(_run(runner, ["brew", "info", "--json=v2", pkg]) or "{}")
             f0 = info["formulae"][0]
             plan["version"] = f0["versions"]["stable"]
             files = f0.get("bottle", {}).get("stable", {}).get("files", {})
@@ -140,8 +163,20 @@ def install_plan(tool: str, src: str, runner=subprocess.run) -> dict:
     return plan
 
 
-def _do_install(tool, plan, cfg, runner, res, log):
-    proc = runner(shlex.split(plan["command"]), capture_output=True, text=True)
+def _has_passwordless_sudo(runner) -> bool:
+    try:
+        p = runner(["sudo", "-n", "true"], capture_output=True, text=True)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _do_install(tool, plan, cfg, runner, res, log, non_interactive=False):
+    cmd = plan["command"]
+    if plan["source"] == "apt" and non_interactive and not _is_root():
+        cmd = f"sudo -n apt-get install -y {plan['package']}"
+        res["command"] = cmd
+    proc = runner(shlex.split(cmd), capture_output=True, text=True)
     res["returncode"] = proc.returncode
     path = shutil.which(tool)
     if proc.returncode == 0 and path:
@@ -183,7 +218,7 @@ def resolve(tool, cfg, runner=subprocess.run, prompt_fn=input, interactive=None)
         res["action"] = "blocked_no_trusted_source"
         append_jsonl(log, {"ts": now(), "event": "blocked", **res})
         return res
-    plan = install_plan(tool, src, runner)
+    plan = install_plan(tool, src, runner, cfg=cfg)
     res.update(plan)
 
     if mode == "dry-run":
@@ -198,7 +233,7 @@ def resolve(tool, cfg, runner=subprocess.run, prompt_fn=input, interactive=None)
             ans = prompt_fn(f"Install {tool} via {src}? {plan['command']} [y/N] ")
             if ans.strip().lower() in ("y", "yes"):
                 append_jsonl(log, {"ts": now(), "event": "approved", "tool": tool})
-                _do_install(tool, plan, cfg, runner, res, log)
+                _do_install(tool, plan, cfg, runner, res, log, non_interactive=False)
             else:
                 res["action"] = "declined"
                 append_jsonl(log, {"ts": now(), "event": "declined", "tool": tool})
@@ -209,8 +244,11 @@ def resolve(tool, cfg, runner=subprocess.run, prompt_fn=input, interactive=None)
         elif tool not in cfg["allowlist"]:
             res["action"] = "blocked_not_allowlisted"
             append_jsonl(log, {"ts": now(), "event": "blocked", **res})
+        elif src == "apt" and not _is_root() and not _has_passwordless_sudo(runner):
+            res["action"] = "blocked_needs_sudo"
+            append_jsonl(log, {"ts": now(), "event": "blocked", **res})
         else:
-            _do_install(tool, plan, cfg, runner, res, log)
+            _do_install(tool, plan, cfg, runner, res, log, non_interactive=True)
     return res
 
 

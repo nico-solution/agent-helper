@@ -1,28 +1,33 @@
-import json, os, stat, tempfile, unittest
+import json, os, tempfile, threading, unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from agent_helper.living_plan import LivingPlan
 from agent_helper.step_guard import StepGuard
+from agent_helper import mcp_server
 from agent_helper import tool_resolver as tr
+from agent_helper.util import append_jsonl
 
 TOOL = "nonexistent-xyz"
 
 
 def cfg(t, **kw):
-    c = {"enabled": False, "mode": "ask", "allowlist": ["ffmpeg", TOOL],
+    c = {"enabled": False, "mode": "ask", "allowlist": ["ffmpeg", TOOL, "convert"],
          "trusted_sources": ["apt", "brew", "winget"], "log_path": f"{t}/log.jsonl",
-         "linked_dirs": [], "skill_dirs": [], "cache_path": f"{t}/cache.json"}
+         "linked_dirs": [], "skill_dirs": [], "cache_path": f"{t}/cache.json",
+         "package_map": {}}
     c.update(kw); return c
 
 
 class FakeRunner:
-    def __init__(self, install_rc=0, state=None):
-        self.calls, self.install_rc, self.state = [], install_rc, state
+    def __init__(self, install_rc=0, state=None, sudo_ok=True):
+        self.calls, self.install_rc, self.state, self.sudo_ok = [], install_rc, state, sudo_ok
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
+        if cmd == ["sudo", "-n", "true"]:
+            return SimpleNamespace(returncode=0 if self.sudo_ok else 1, stdout="", stderr="password required")
         if "install" in cmd:
             if self.install_rc == 0 and self.state is not None:
                 self.state["installed"] = True
@@ -37,12 +42,12 @@ class FakeRunner:
         return [c for c in self.calls if "install" in c]
 
 
-def fake_which(state, manager="apt-get"):
+def fake_which(state, manager="apt-get", tool_name=TOOL):
     def which(name):
         if name == manager:
             return f"/usr/bin/{manager}"
-        if name == TOOL and state.get("installed"):
-            return f"/usr/bin/{TOOL}"
+        if name == tool_name and state.get("installed"):
+            return f"/usr/bin/{tool_name}"
         return None
     return which
 
@@ -98,6 +103,18 @@ class Resolver(unittest.TestCase):
                     r = tr.resolve(TOOL, cfg(t, mode=m, enabled=True), runner=FakeRunner(), interactive=True)
                     self.assertEqual(r["action"], "blocked_no_trusted_source")
 
+    def test_package_map_default_and_override(self):
+        with tempfile.TemporaryDirectory() as t:
+            runner = FakeRunner()
+            with mock.patch.object(tr.shutil, "which", fake_which({}, tool_name="convert")):
+                r = tr.resolve("convert", cfg(t, mode="dry-run"), runner=runner)
+                self.assertEqual(r["package"], "imagemagick")
+                self.assertIn("imagemagick", r["command"])
+                self.assertEqual(r["target_path"], "/usr/bin/convert")
+                r2 = tr.resolve("convert", cfg(t, mode="dry-run", package_map={"convert": "graphicsmagick"}), runner=runner)
+                self.assertEqual(r2["package"], "graphicsmagick")
+                self.assertIn("graphicsmagick", r2["command"])
+
 
 class Modes(unittest.TestCase):
     def run_mode(self, t, runner=None, **kw):
@@ -142,6 +159,18 @@ class Modes(unittest.TestCase):
             self.assertEqual(r["action"], "blocked_not_allowlisted")
             self.assertFalse(run.installs())
 
+    def test_auto_non_interactive_sudo_guard(self):
+        with tempfile.TemporaryDirectory() as t:
+            with mock.patch.object(tr, "_is_root", return_value=False):
+                r, run = self.run_mode(t, runner=FakeRunner(sudo_ok=False), mode="auto", enabled=True)
+                self.assertEqual(r["action"], "blocked_needs_sudo")
+                self.assertFalse(run.installs())
+        with tempfile.TemporaryDirectory() as t:
+            with mock.patch.object(tr, "_is_root", return_value=False):
+                r, run = self.run_mode(t, runner=FakeRunner(sudo_ok=True), mode="auto", enabled=True)
+                self.assertEqual(r["action"], "installed")
+                self.assertEqual(run.installs()[0][:3], ["sudo", "-n", "apt-get"])
+
     def test_auto_success_and_failure(self):
         with tempfile.TemporaryDirectory() as t:
             r, run = self.run_mode(t, mode="auto", enabled=True)
@@ -183,6 +212,22 @@ class Guard(unittest.TestCase):
             self.assertEqual(g.status("s1"), "completed"); self.assertEqual(g.status("s2"), "pending")
             self.assertTrue(g.can_run("s2")); self.assertFalse(g.can_run("s3"))
 
+    def test_run_enforces_dependencies(self):
+        with tempfile.TemporaryDirectory() as t:
+            g = self.mk(t)
+            g.register("s1"); g.register("s2", ["s1"])
+            calls = []
+            def runner(cmd, **kw):
+                calls.append(cmd)
+                return SimpleNamespace(returncode=0 if cmd[0] == "ok" else 2, stdout="", stderr="err")
+            r = g.run("s2", "ok", runner=runner)
+            self.assertEqual(r["status"], "blocked_by_dependency")
+            self.assertEqual(r["unmet_dependencies"], ["s1"])
+            self.assertFalse(calls)
+            self.assertEqual(g.run("s1", "ok", runner=runner)["status"], "completed")
+            self.assertEqual(g.run("s2", "fail", runner=runner)["status"], "blocked")
+            self.assertEqual(len(calls), 2)
+
     def test_repeat_and_persistence(self):
         with tempfile.TemporaryDirectory() as t:
             self.mk(t).check("s", "c", 1, "e")
@@ -198,8 +243,29 @@ class Guard(unittest.TestCase):
             self.assertEqual(set(r), {"step_id", "status", "trigger", "detail", "cleared_at", "evidence"})
             self.assertEqual(g.last_cleared("s")["step_id"], "s")
             with self.assertRaises(ValueError): g.clear("s")  # no longer blocked
-            g.register("ok"); 
+            g.register("ok")
             with self.assertRaises(ValueError): g.clear("ok")
+
+    def test_concurrent_writes_valid(self):
+        with tempfile.TemporaryDirectory() as t:
+            g = self.mk(t)
+            log = f"{t}/conc.jsonl"
+            errors = []
+            def worker(i):
+                try:
+                    g.check(f"s-{i}", "cmd", 0)
+                    append_jsonl(log, {"i": i})
+                except Exception as exc:
+                    errors.append(exc)
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+            for th in threads: th.start()
+            for th in threads: th.join()
+            self.assertFalse(errors)
+            state = json.loads(Path(f"{t}/s.json").read_text())
+            self.assertEqual(len(state), 20)
+            lines = Path(log).read_text().splitlines()
+            self.assertEqual(len(lines), 20)
+            self.assertEqual({json.loads(l)["i"] for l in lines}, set(range(20)))
 
 
 class Plan(unittest.TestCase):
@@ -231,6 +297,50 @@ class Plan(unittest.TestCase):
             self.assertEqual(len(p.unanswered()), 2)
             p.answer(0, "yes")
             self.assertEqual([q["question"] for q in p.unanswered()], ["q2?"])
+
+
+class McpServer(unittest.TestCase):
+    def test_protocol_and_tools(self):
+        with tempfile.TemporaryDirectory() as t:
+            g = StepGuard(f"{t}/s.json", f"{t}/s.log")
+            p = LivingPlan(f"{t}/p.json")
+            init = mcp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, g, p)
+            self.assertEqual(init["result"]["serverInfo"]["name"], "agent-helper")
+            self.assertIsNone(mcp_server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}, g, p))
+            self.assertEqual(mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"}, g, p)["result"], {})
+            tlist = mcp_server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, g, p)
+            self.assertEqual(len(tlist["result"]["tools"]), 7)
+            bad_method = mcp_server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "nope"}, g, p)
+            self.assertEqual(bad_method["error"]["code"], -32601)
+
+            def call(name, args):
+                resp = mcp_server.handle_message(
+                    {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}},
+                    g, p,
+                )
+                return json.loads(resp["result"]["content"][0]["text"]), resp["result"]["isError"]
+
+            cfg_path = f"{t}/cfg.toml"
+            Path(cfg_path).write_text(f'[auto_install]\nlog_path = "{t}/log.jsonl"\n[resolver]\ncache_path = "{t}/c.json"\n')
+            res, err = call("resolve_tools", {"items": ["sh"], "mode": "dry-run", "config_path": cfg_path})
+            self.assertFalse(err); self.assertEqual(res[0]["status"], "found")
+
+            _, err = call("guard_register", {"step_id": "s1"})
+            self.assertFalse(err)
+            res, err = call("guard_check", {"step_id": "s1", "exit_code": 1, "error": "bad"})
+            self.assertFalse(err); self.assertEqual(res["status"], "blocked")
+            res, err = call("guard_clear", {"step_id": "s1"})
+            self.assertFalse(err); self.assertEqual(res["status"], "cleared")
+
+            _, err = call("plan_create", {"steps": ["a", "b"], "questions": ["q?"]})
+            self.assertFalse(err)
+            res, err = call("plan_revise", {"steps": ["a", "c"], "what_changed": "b->c", "from_guard_step": "s1"})
+            self.assertFalse(err); self.assertEqual(res["trigger"], "step_guard_failure")
+            res, err = call("plan_show", {"include_log": True})
+            self.assertFalse(err); self.assertEqual(len(res["revisions"]), 1)
+
+            _, err = call("unknown_tool", {})
+            self.assertTrue(err)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "agent-helper": {
+      "command": "agent-helper-mcp"
+    }
+  }
+}
